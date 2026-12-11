@@ -1,9 +1,9 @@
 /*
  * download.c - cliente FTP simples (RCOM Lab 2, Parte 1)
  *
- * Uso:   ./download ftp://[<user>:<password>@]<host>/<url-path>
- * Ex.:   ./download ftp://ftp.up.pt/pub/gnu/emacs/elisp-manual-21-2.8.tar.gz
- *        ./download ftp://user:pass@host/pasta/ficheiro
+ * Uso:   ./download ftp://[<user>[:<password>]@]<host>/<url-path>
+ * Ex.:   ./download ftp://ftp.netlab.fe.up.pt/pub/teste.txt
+ *        ./download ftp://rcom:rcom@ftp.netlab.fe.up.pt/var/ftp/pub/teste.txt
  *
  * Fases: 1 parse do URL -> 2 DNS -> 3 ligação de controlo -> 4 login
  *        -> 5 modo binário + passivo -> 6 ligação de dados -> 7 RETR
@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -31,7 +32,26 @@ struct url {
 };
 
 /* ---------- 1. Parse do URL ---------- */
-/* Formato: ftp://[<user>:<password>@]<host>/<url-path> */
+/* Descodifica %XX (RFC 1738), p.ex. %40 -> '@'. Recusa \r, \n e \0: os dois primeiros
+ * permitiriam injetar comandos FTP extra e o \0 cortaria a string. */
+int url_decode(char *s) {
+    char *out = s;
+    for (; *s; s++) {
+        if (*s == '%' && isxdigit((unsigned char) s[1]) && isxdigit((unsigned char) s[2])) {
+            char hex[3] = { s[1], s[2], '\0' };
+            *out = (char) strtol(hex, NULL, 16);
+            s += 2;
+        } else {
+            *out = *s;
+        }
+        if (*out == '\r' || *out == '\n' || *out == '\0') return -1;
+        out++;
+    }
+    *out = '\0';
+    return 0;
+}
+
+/* Formato: ftp://[<user>[:<password>]@]<host>/<url-path> */
 int parse_url(const char *input, struct url *u) {
     const char *prefix = "ftp://";
     if (strncmp(input, prefix, strlen(prefix)) != 0) return -1;
@@ -44,9 +64,15 @@ int parse_url(const char *input, struct url *u) {
     const char *at = memchr(p, '@', slash - p);
     if (at != NULL) {
         const char *colon = memchr(p, ':', at - p);
-        if (colon == NULL) return -1;
-        snprintf(u->user, sizeof(u->user), "%.*s", (int)(colon - p), p);
-        snprintf(u->password, sizeof(u->password), "%.*s", (int)(at - colon - 1), colon + 1);
+        if (colon == NULL) {            /* só user, sem password: password vazia */
+            snprintf(u->user, sizeof(u->user), "%.*s", (int)(at - p), p);
+            u->password[0] = '\0';
+        } else {
+            snprintf(u->user, sizeof(u->user), "%.*s", (int)(colon - p), p);
+            snprintf(u->password, sizeof(u->password), "%.*s", (int)(at - colon - 1), colon + 1);
+        }
+        if (url_decode(u->user) != 0 || url_decode(u->password) != 0) return -1;
+        if (strlen(u->user) == 0) return -1;
         p = at + 1;
     } else {
         strcpy(u->user, "anonymous");
@@ -55,7 +81,9 @@ int parse_url(const char *input, struct url *u) {
 
     snprintf(u->host, sizeof(u->host), "%.*s", (int)(slash - p), p);
     if (strlen(u->host) == 0) return -1;
-    snprintf(u->path, sizeof(u->path), "%s", slash + 1);
+    /* caminho absoluto (com a '/' inicial), p.ex. /pub/teste.txt ou /var/ftp/pub/teste.txt */
+    snprintf(u->path, sizeof(u->path), "%s", slash);
+    if (url_decode(u->path) != 0) return -1;
 
     const char *last = strrchr(u->path, '/');
     snprintf(u->filename, sizeof(u->filename), "%s", last ? last + 1 : u->path);
@@ -127,7 +155,7 @@ int read_reply(int fd, char *last) {
 
 /* Envia um comando terminado em \r\n (o telnet fazia isto sozinho) */
 int send_cmd(int fd, const char *cmd, const char *arg) {
-    char buf[MAX_LEN];
+    char buf[MAX_LEN + 16];   /* "RETR " + caminho (até 1023) + "\r\n" */
     if (arg) snprintf(buf, sizeof(buf), "%s %s\r\n", cmd, arg);
     else     snprintf(buf, sizeof(buf), "%s\r\n", cmd);
     if (strcmp(cmd, "PASS") == 0) printf("> PASS ****\n");
@@ -135,14 +163,21 @@ int send_cmd(int fd, const char *cmd, const char *arg) {
     return write(fd, buf, strlen(buf)) == (ssize_t) strlen(buf) ? 0 : -1;
 }
 
+/* Envia um comando e devolve o código da resposta (-1 se o envio ou a leitura falhar) */
+int command(int fd, const char *cmd, const char *arg, char *reply) {
+    if (send_cmd(fd, cmd, arg) != 0) return -1;
+    return read_reply(fd, reply);
+}
+
 void fail(const char *phase) {
+    fflush(stdout);
     fprintf(stderr, "\nERRO na fase: %s\n", phase);
     exit(1);
 }
 
 int main(int argc, char *argv[]) {
     if (argc != 2) {
-        fprintf(stderr, "Uso: %s ftp://[<user>:<password>@]<host>/<url-path>\n", argv[0]);
+        fprintf(stderr, "Uso: %s ftp://[<user>[:<password>]@]<host>/<url-path>\n", argv[0]);
         return 1;
     }
 
@@ -164,26 +199,21 @@ int main(int argc, char *argv[]) {
     if (read_reply(ctrl, reply) != 220) fail("boas-vindas do servidor (esperado 220)");
 
     /* 4. Login: USER -> 331 (ou 230 direto), PASS -> 230 */
-    send_cmd(ctrl, "USER", u.user);
-    int code = read_reply(ctrl, reply);
-    if (code == 331) {
-        send_cmd(ctrl, "PASS", u.password);
-        code = read_reply(ctrl, reply);
-    }
+    int code = command(ctrl, "USER", u.user, reply);
+    if (code == 331) code = command(ctrl, "PASS", u.password, reply);
     if (code != 230) fail("autenticação (USER/PASS)");
 
     /* 5. Modo binário e modo passivo */
-    send_cmd(ctrl, "TYPE", "I");
-    if (read_reply(ctrl, reply) != 200) fail("TYPE I (modo binário)");
+    if (command(ctrl, "TYPE", "I", reply) != 200) fail("TYPE I (modo binário)");
 
-    send_cmd(ctrl, "PASV", NULL);
-    if (read_reply(ctrl, reply) != 227) fail("PASV (modo passivo)");
+    if (command(ctrl, "PASV", NULL, reply) != 227) fail("PASV (modo passivo)");
 
-    /* 227 Entering Passive Mode (h1,h2,h3,h4,p1,p2). */
+    /* 227 Entering Passive Mode (h1,h2,h3,h4,p1,p2).
+     * O RFC 959 não obriga aos parênteses: procurar o 1.º dígito depois do código */
     int h1, h2, h3, h4, p1, p2;
-    char *open = strchr(reply, '(');
-    if (open == NULL ||
-        sscanf(open, "(%d,%d,%d,%d,%d,%d)", &h1, &h2, &h3, &h4, &p1, &p2) != 6)
+    char *q = reply + 3;
+    while (*q && !isdigit((unsigned char) *q)) q++;
+    if (sscanf(q, "%d,%d,%d,%d,%d,%d", &h1, &h2, &h3, &h4, &p1, &p2) != 6)
         fail("interpretar resposta 227");
     char data_ip[64];
     snprintf(data_ip, sizeof(data_ip), "%d.%d.%d.%d", h1, h2, h3, h4);
@@ -195,32 +225,36 @@ int main(int argc, char *argv[]) {
     if (data < 0) fail("ligação de dados");
 
     /* 7. Pedir o ficheiro: espera 150 (ou 125) */
-    send_cmd(ctrl, "RETR", u.path);
-    code = read_reply(ctrl, reply);
+    code = command(ctrl, "RETR", u.path, reply);
     if (code != 150 && code != 125) fail("RETR (ficheiro não existe ou sem permissão)");
 
     /* 8. Ler da ligação de dados até o servidor fechar (read devolve 0) */
     FILE *f = fopen(u.filename, "wb");
     if (f == NULL) { perror("fopen()"); fail("criar ficheiro local"); }
-    char buf[MAX_LEN];
+    static char buf[65536];
     ssize_t n;
     long total = 0;
+    int write_err = 0;
     while ((n = read(data, buf, sizeof(buf))) > 0) {
-        fwrite(buf, 1, n, f);
+        if (fwrite(buf, 1, n, f) != (size_t) n) { write_err = 1; break; }
         total += n;
     }
-    fclose(f);
+    if (fclose(f) != 0) write_err = 1;
     close(data);
-    if (n < 0) fail("receber dados");
+    /* em caso de erro não deixar um ficheiro incompleto no diretório */
+    if (write_err) { perror("fwrite()"); remove(u.filename); fail("escrever ficheiro local"); }
+    if (n < 0) { remove(u.filename); fail("receber dados"); }
     printf("Recebidos %ld bytes -> %s\n", total, u.filename);
 
     /* 9. Confirmação final 226 na ligação de controlo */
     code = read_reply(ctrl, reply);
-    if (code != 226 && code != 250) fail("fim da transferência (esperado 226)");
+    if (code != 226 && code != 250) {
+        remove(u.filename);
+        fail("fim da transferência (esperado 226)");
+    }
 
     /* 10. QUIT */
-    send_cmd(ctrl, "QUIT", NULL);
-    read_reply(ctrl, reply);
+    command(ctrl, "QUIT", NULL, reply);
     close(ctrl);
 
     printf("Download concluído com sucesso.\n");
